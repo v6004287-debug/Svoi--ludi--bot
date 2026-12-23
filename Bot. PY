@@ -133,20 +133,27 @@ def main():
     old = tg("getUpdates", offset=-1)
     offset = old[-1]["update_id"] + 1 if old else 0
     print("Бот работает. Пиши ему в Телеграме.", flush=True)
+    fails, told = 0, False
     while True:
         try:
             updates = tg("getUpdates", offset=offset, timeout=30,
                          allowed_updates='["message","callback_query"]')
+            fails, told = 0, False
             for update in updates:
                 offset = update["update_id"] + 1
                 handle(update)
         except Exception as e:
+            fails += 1
             print("Ошибка:", e, flush=True)
-            if OWNER_ID:
+            # одиночные сетевые обрывы переживаем молча,
+            # пишем только если ошибки идут подряд
+            if OWNER_ID and fails >= 5 and not told:
                 try:
-                    say("Ошибка: %s" % e)
+                    say("Бот не может связаться с Телеграмом уже "
+                        "несколько раз подряд. Последняя ошибка: %s" % e)
+                    told = True
                 except Exception:
                     pass
-            time.sleep(5)
+            time.sleep(min(5 * fails, 60))
 
 main()
