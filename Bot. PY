@@ -1,4 +1,6 @@
 import json, os, re, html, time
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 import urllib.request, urllib.parse
 import xml.etree.ElementTree as ET
 
@@ -35,6 +37,22 @@ CHECK = (
     "Если пунктов нет, напиши: явных мест не заметил."
 )
 
+# Оценка важности новостей. Это подсказка, а не истина
+RANK = (
+    "Ты помогаешь выбрать новости для телеграм-канала о СВО и жизни страны, "
+    "с упором на поиск выхода из кризиса. Тебе дадут нумерованные новости. "
+    "Для каждой поставь целые оценки от 0 до 3 по признакам: "
+    "t (близость к темам канала: {topics}), "
+    "p (касается ли обычных людей: цены, тепло, свет, выплаты), "
+    "d (есть ли о чём спорить: новая позиция, заявление, расхождение), "
+    "c (полнота: из заголовка и текста понятно кто, что и когда), "
+    "r (риск: 0 нет, 3 высокий, например оценки армии, призывы, цифры потерь). "
+    "Ответь только JSON-массивом вида "
+    '[{{"n":1,"t":2,"p":0,"d":1,"c":3,"r":0,"why":"до 12 слов"}}] без другого текста.'
+)
+DEFAULT_TOPICS = ["СВО", "переговоры", "перемирие", "санкции", "экономика", "цены"]
+HISTORY_MAX = 40
+
 HELP = (
     "новости - свежие заголовки\n"
     "источники - список лент\n"
@@ -44,21 +62,26 @@ HELP = (
     "правило: ТЕКСТ - добавить правило\n"
     "убери правило НОМЕР\n"
     "сброс правил - убрать все добавленные\n"
-    "проверка - включить или выключить подсказки перед публикацией\n\n"
+    "проверка - включить или выключить подсказки перед публикацией\n"
+    "важное - пять самых важных новостей с пояснением\n"
+    "темы: СЛОВА ЧЕРЕЗ ЗАПЯТУЮ - темы для оценки важности\n\n"
     "Когда есть черновик, любое другое сообщение становится твоим мнением."
 )
 
 news, draft, number = [], None, 0
 sources, extra, checking = [DEFAULT_FEED], [], True
+topics, history = list(DEFAULT_TOPICS), []
 
 def load_settings():
-    global sources, extra, checking
+    global sources, extra, checking, topics, history
     try:
         with open(SETTINGS, encoding="utf-8") as f:
             data = json.load(f)
         sources = data["sources"] or [DEFAULT_FEED]
         extra = data["rules"]
         checking = data.get("check", True)
+        topics = data.get("topics") or list(DEFAULT_TOPICS)
+        history = data.get("history", [])
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -68,7 +91,8 @@ def save_settings():
     try:
         os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
         with open(SETTINGS, "w", encoding="utf-8") as f:
-            json.dump({"sources": sources, "rules": extra, "check": checking},
+            json.dump({"sources": sources, "rules": extra, "check": checking,
+                       "topics": topics, "history": history[-HISTORY_MAX:]},
                       f, ensure_ascii=False)
     except OSError as e:
         say("Изменил, но не смог сохранить, после перезапуска пропадёт: %s" % e)
@@ -119,13 +143,21 @@ def source_name(link):
 def blocked(url):
     return any(word in url.lower() for word in BLOCKED)
 
+def parse_date(text):
+    try:
+        d = parsedate_to_datetime(text)
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
 def read_feed(url):
     items = []
     for i in ET.fromstring(get(url)).findall(".//item"):
         title = (i.findtext("title") or "").strip()
         link = (i.findtext("link") or "").strip()
         if title and link.startswith("http") and not blocked(link):
-            items.append((title, link, clean(i.findtext("description"))))
+            items.append((title, link, clean(i.findtext("description")),
+                          parse_date(i.findtext("pubDate"))))
     return items[:15]
 
 def load_news():
@@ -147,7 +179,7 @@ def load_news():
         say("Новостей нет.")
         return
     lines = ["%d. %s (%s)" % (n, t, source_name(link))
-             for n, (t, link, _) in enumerate(news, 1)]
+             for n, (t, link, _s, _m) in enumerate(news, 1)]
     say("\n\n".join(lines) + "\n\nПришли номер новости.")
 
 def article(link):
@@ -156,6 +188,101 @@ def article(link):
     if not parts:
         parts = re.findall(r"<p(?:\s[^>]*)?>(.*?)</p>", page, re.S)
     return "\n".join(clean(p) for p in parts).strip()[:6000]
+
+# слова-пустышки при сравнении заголовков
+STOP = set("что как это его ее их при для или тоже тоже".split())
+
+def words(title):
+    return {w[:5] for w in re.findall(r"[а-яёa-z0-9]+", title.lower())
+            if len(w) > 3 and w not in STOP}
+
+def same_story(a, b):
+    wa, wb = words(a), words(b)
+    both = len(wa & wb)
+    return both >= 3 and both / max(1, min(len(wa), len(wb))) >= 0.5
+
+def freshness(moment, now):
+    if not moment:
+        return 1.0
+    hours = (now - moment).total_seconds() / 3600
+    return 3.0 if hours < 3 else 2.0 if hours < 8 else 1.0 if hours < 24 else 0.0
+
+def seen_before(title):
+    return any(same_story(title, old) for old in history)
+
+def ask_scores(pool):
+    text = "\n".join("%d. %s. %s" % (n, t, d[:200])
+                     for n, (t, _l, d, _m, _s) in enumerate(pool, 1))
+    raw = ask_model(RANK.format(topics=", ".join(topics)), text)
+    part = raw[raw.find("["):raw.rfind("]") + 1]
+    return {int(x["n"]): x for x in json.loads(part)}
+
+def rank_news():
+    now = datetime.now(timezone.utc)
+    pool, failed = [], []
+    for url in sources:
+        try:
+            pool += [(t, l, d, m, source_name(l)) for (t, l, d, m) in read_feed(url)]
+        except Exception:
+            failed.append(source_name(url))
+    if failed:
+        say("Не открылись ленты: " + ", ".join(failed))
+    if not pool:
+        say("Новостей нет.")
+        return None
+    fresh_only = [x for x in pool if freshness(x[3], now) > 0]
+    pool = (fresh_only or pool)[:30]
+    try:
+        scores = ask_scores(pool)
+    except Exception as e:
+        say("Оценка не получилась (%s). Покажу обычный список." % e)
+        return None
+    ranked = []
+    for n, (t, l, d, m, src) in enumerate(pool, 1):
+        sc = scores.get(n, {})
+        names = {x[4] for x in pool if same_story(t, x[0])} | {src}
+        fresh = freshness(m, now)
+        total = (2 * sc.get("t", 0) + 1.5 * sc.get("p", 0) + sc.get("d", 0)
+                 + 0.5 * sc.get("c", 0) + fresh + 1.5 * (len(names) - 1))
+        if seen_before(t):
+            total -= 4
+        ranked.append((total, t, l, d, m, src, sc, len(names), fresh))
+    ranked.sort(key=lambda x: -x[0])
+    top, used = [], []
+    for item in ranked:
+        if any(same_story(item[1], u) for u in used):
+            continue
+        used.append(item[1])
+        top.append(item)
+        if len(top) == 5:
+            break
+    return top
+
+def show_top():
+    global news
+    say("Оцениваю новости, подожди.")
+    top = rank_news()
+    if top is None:
+        load_news()
+        return
+    news = [(t, l, d, m) for (_s, t, l, d, m, _src, _sc, _n, _f) in top]
+    lines = []
+    for n, (total, t, l, d, m, src, sc, names, fresh) in enumerate(top, 1):
+        marks = []
+        if sc.get("t", 0) >= 2: marks.append("по теме")
+        if sc.get("p", 0) >= 2: marks.append("касается людей")
+        if sc.get("d", 0) >= 2: marks.append("есть что обсудить")
+        if names > 1: marks.append("пишут %d источника" % names)
+        if fresh >= 2: marks.append("свежая")
+        if seen_before(t): marks.append("похожее уже было")
+        line = "%d. %s (%s)\n   %s" % (n, t, src, ", ".join(marks) or "без явных плюсов")
+        if sc.get("why"):
+            line += "\n   " + str(sc["why"])
+        if sc.get("r", 0) >= 2:
+            line += "\n   Осторожно: тема рискованная, перечитай внимательно."
+        lines.append(line)
+    say("Главное сейчас:\n\n" + "\n\n".join(lines)
+        + "\n\nЭто оценка модели по признакам, а не истина. Пришли номер новости.")
 
 def show_sources():
     lines = ["%d. %s\n%s" % (n, source_name(u), u)
@@ -195,6 +322,18 @@ def command(text):
     low = text.lower()
     if low in ("новости", "/news"):
         load_news()
+    elif low == "важное":
+        show_top()
+    elif low == "темы":
+        say("Темы: " + ", ".join(topics))
+    elif re.match(r"темы\s*:", low):
+        new = [w.strip() for w in text.split(":", 1)[1].split(",") if w.strip()]
+        if new:
+            topics[:] = new[:12]
+            save_settings()
+            say("Темы: " + ", ".join(topics))
+        else:
+            say("Напиши так: темы: переговоры, перемирие, цены")
     elif low in ("помощь", "/help", "/start"):
         say(HELP)
     elif low == "источники":
@@ -264,7 +403,7 @@ def on_message(text):
     if command(text):
         return
     if text.isdigit() and 1 <= int(text) <= len(news):
-        title, link, summary = news[int(text) - 1]
+        title, link, summary, _m = news[int(text) - 1]
         say("Пишу черновик, подожди.")
         try:
             source = article(link)
@@ -277,7 +416,7 @@ def on_message(text):
             return
         post = write_post(title, source)
         number += 1
-        draft = {"body": post, "link": link, "opinion": ""}
+        draft = {"body": post, "link": link, "opinion": "", "title": title}
         build()
         show_draft()
     elif draft and text and not text.startswith("/") and not text.isdigit():
@@ -303,6 +442,8 @@ def on_button(data):
         return
     if action == "pub":
         tg("sendMessage", chat_id=CHAT_ID, text=draft["text"][:4000])
+        history.append(draft["title"])
+        save_settings()
         say("Опубликовано.")
     else:
         say("Отменено.")
