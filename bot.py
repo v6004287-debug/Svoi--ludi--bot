@@ -58,7 +58,25 @@ DEFAULT_REMIND = "00:00"
 
 DEFAULT_DIGEST = {"days": [0, 1, 2, 3, 4, 5, 6], "time": "06:00", "on": True}
 
+# Рубрики из контент-плана. Модель пишет только факты, оценку и вывод - автор
+RUBRICS = {
+    "разбор": ("Разбор",
+               "Это рубрика «Разбор». Напиши только часть «Факт»: что произошло, "
+               "кто это сказал, что пока не подтверждено. До 1000 знаков. "
+               "Оценку и вывод не пиши."),
+    "спокойно": ("Спокойно о главном",
+                 "Это рубрика «Спокойно о главном». Простыми словами, без "
+                 "тревожного тона: что известно, что пока неизвестно и как это "
+                 "касается обычных людей, только если об этом есть в тексте. "
+                 "До 900 знаков. Оценку и вывод не пиши."),
+}
+
 HELP = (
+    "ссылка на статью - черновик по ней\n"
+    "разбор 2 или спокойно 2 - черновик в рубрике (можно со ссылкой)\n"
+    "правка: короче - переделать черновик\n"
+    "верни - отменить последнюю правку\n"
+    "оценка: текст и вывод: текст - для рубрик\n"
     "сводка - настройки утреннего топ-5\n"
     "сводка: 07:30 или сводка: пн ср пт 08:00\n"
     "сводка выкл\n"
@@ -245,12 +263,24 @@ def load_news():
              for n, (t, link, _s, _d) in enumerate(news, 1)]
     say("\n\n".join(lines) + "\n\nПришли номер новости.")
 
-def article(link):
-    page = get(link).decode("utf-8", "replace")
+def read_page(link):
+    raw = get(link)
+    code = "cp1251" if re.search(rb"charset=[\"']?windows-1251", raw[:3000], re.I) else "utf-8"
+    return raw.decode(code, "replace")
+
+def page_text(page):
     parts = re.findall(r'class="article__text"[^>]*>(.*?)</div>', page, re.S)
     if not parts:
         parts = re.findall(r"<p(?:\s[^>]*)?>(.*?)</p>", page, re.S)
     return "\n".join(clean(p) for p in parts).strip()[:6000]
+
+def article(link):
+    return page_text(read_page(link))
+
+def page_title(page):
+    m = (re.search(r'<meta[^>]*property="og:title"[^>]*content="([^"]*)"', page)
+         or re.search(r"<title[^>]*>(.*?)</title>", page, re.S))
+    return clean(m.group(1)) if m else ""
 
 def words(title):
     return {w[:5] for w in re.findall(r"[а-яёa-z0-9]+", title.lower())
@@ -651,42 +681,136 @@ def ask_model(system, user, wait=180):
     reply = json.loads(urllib.request.urlopen(req, timeout=wait).read())
     return reply["choices"][0]["message"]["content"].strip()
 
-def write_post(title, text):
-    return ask_model("\n".join([RULES] + extra), title + "\n\n" + text)
+def write_post(title, text, rubric=""):
+    task = [RULES]
+    if rubric:
+        task.append(RUBRICS[rubric][1] + " Это важнее ограничения в 700 знаков.")
+    return ask_model("\n".join(task + extra), title + "\n\n" + text)
+
+def new_draft(title, link, source, rubric):
+    global draft, number
+    post = write_post(title, source, rubric)
+    number += 1
+    draft = {"body": post, "link": link, "opinion": "", "verdict": "",
+             "title": title, "source": source, "rubric": rubric, "prev": []}
+    build()
+    show_draft()
+    if rubric:
+        say("Теперь твоя часть. Напиши «оценка: ...», потом «вывод: ...».")
+
+def from_news(n, rubric=""):
+    if not 1 <= n <= len(news):
+        say("Нет новости с таким номером. Напиши «новости» или «важное».")
+        return
+    title, link, summary, _date = news[n - 1]
+    say("Пишу черновик, подожди.")
+    try:
+        source = article(link)
+    except Exception:
+        source = ""
+    if len(source) < 200:
+        source = summary
+    if not source:
+        say("Не смог прочитать статью, выбери другую.")
+        return
+    new_draft(title, link, source, rubric)
+
+def from_link(link, rubric=""):
+    if blocked(link):
+        say("Этот ресурс в посты не беру: ни цитат, ни упоминаний.")
+        return
+    if (urllib.parse.urlparse(link).hostname or "") in ("t.me", "telegram.me"):
+        say("Ссылки на Телеграм я не читаю. Пришли ссылку на статью.")
+        return
+    say("Читаю статью, подожди.")
+    try:
+        page = read_page(link)
+    except Exception as e:
+        say("Не открыл страницу: %s" % e)
+        return
+    source = page_text(page)
+    if len(source) < 200:
+        say("Не смог прочитать текст статьи. Попробуй другую ссылку.")
+        return
+    new_draft(page_title(page) or source[:80], link, source, rubric)
+
+def redraw():
+    global number
+    number += 1
+    build()
+    show_draft()
+
+def edit_draft(wish):
+    if not draft:
+        say("Сейчас нет черновика. Сначала выбери новость.")
+        return
+    if not wish:
+        say("Напиши так: правка: сделай короче")
+        return
+    say("Переделываю, подожди.")
+    task = [RULES]
+    if draft["rubric"]:
+        task.append(RUBRICS[draft["rubric"]][1])
+    task += extra
+    task.append("Переделай черновик по пожеланию автора. Факты бери только из "
+                "исходного текста. Ответь только новым текстом.")
+    body = ask_model("\n".join(task), "Исходный текст:\n%s\n\nЧерновик:\n%s"
+                     "\n\nПожелание: %s" % (draft["source"], draft["body"], wish))
+    draft["prev"].append(draft["body"])
+    draft["body"] = body
+    redraw()
 
 def on_message(text):
-    global draft, number
     if command(text):
         return
+    low = text.lower()
+    pick = re.fullmatch(r"(разбор|спокойно)(?:\s+(\d+|https?://\S+))?", low)
     if text.isdigit() and 1 <= int(text) <= len(news):
-        title, link, summary, _date = news[int(text) - 1]
-        say("Пишу черновик, подожди.")
-        try:
-            source = article(link)
-        except Exception:
-            source = ""
-        if len(source) < 200:
-            source = summary
-        if not source:
-            say("Не смог прочитать статью, выбери другую.")
-            return
-        post = write_post(title, source)
-        number += 1
-        draft = {"body": post, "link": link, "opinion": "", "title": title}
-        build()
-        show_draft()
+        from_news(int(text))
+    elif re.fullmatch(r"https?://\S+", text, re.I):
+        from_link(text)
+    elif pick:
+        rubric, what = pick.group(1), pick.group(2)
+        if not what:
+            say("Напиши номер новости или ссылку: %s 2" % rubric)
+        elif what.isdigit():
+            from_news(int(what), rubric)
+        else:
+            from_link(text.split()[1], rubric)
+    elif low.startswith("правка"):
+        edit_draft(text[6:].strip(" :"))
+    elif low == "верни":
+        if draft and draft["prev"]:
+            draft["body"] = draft["prev"].pop()
+            redraw()
+        else:
+            say("Возвращать нечего.")
     elif draft and text and not text.startswith("/") and not text.isdigit():
-        number += 1
-        draft["opinion"] = text
-        build()
-        show_draft()
+        verdict = re.match(r"вывод\s*:", low)
+        rating = re.match(r"оценка\s*:", low)
+        if draft["rubric"] and verdict:
+            draft["verdict"] = text[verdict.end():].strip()
+        elif draft["rubric"] and rating:
+            draft["opinion"] = text[rating.end():].strip()
+        else:
+            draft["opinion"] = text
+        redraw()
     else:
         say(HELP)
 
 def build():
     text = draft["body"]
-    if draft["opinion"]:
-        text += "\n\nМнение автора: " + draft["opinion"]
+    mine, end = draft["opinion"], draft["verdict"]
+    if draft["rubric"]:
+        text = RUBRICS[draft["rubric"]][0] + "\n\n" + text
+        if mine or end:
+            text += "\n\nМнение автора."
+            if mine:
+                text += "\nОценка: " + mine
+            if end:
+                text += "\nВывод: " + end
+    elif mine:
+        text += "\n\nМнение автора: " + mine
     draft["text"] = (text + "\n\nИсточник: " + source_name(draft["link"])
                      + "\n" + draft["link"])
 
