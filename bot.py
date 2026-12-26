@@ -720,8 +720,20 @@ def ask_model(system, user, wait=180):
             "Authorization": "Bearer " + API_KEY
         }
     )
-    reply = json.loads(urllib.request.urlopen(req, timeout=wait).read())
-    return reply["choices"][0]["message"]["content"].strip()
+    
+    print("OPENAI REQUEST:", MODEL, req.full_url, flush=True)
+    try:
+        with urllib.request.urlopen(req, timeout=wait) as response:
+            reply = json.loads(response.read())
+            print("OPENAI STATUS:", response.status, flush=True)
+            print("OPENAI REQUEST ID:", response.headers.get("x-request-id"), flush=True)
+        print("OPENAI MODEL:", reply.get("model"), flush=True)
+        print("OPENAI TOKENS:", reply.get("usage"), flush=True)
+        return reply["choices"][0]["message"]["content"].strip()
+    except Exception as e:
+        print("OPENAI ERROR:", type(e).__name__, getattr(e, "code", ""), flush=True)
+        raise
+
 
 
 def write_post(title, text, rubric=""):
