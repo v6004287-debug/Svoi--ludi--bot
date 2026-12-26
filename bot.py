@@ -4,19 +4,16 @@ from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
 import xml.etree.ElementTree as ET
 
-# Секреты здесь не пишем: они берутся из настроек Bothost
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-API_KEY = os.environ.get("API_KEY", "").strip()
+API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
 owner = os.environ.get("OWNER_ID", "").strip()
 OWNER_ID = int(owner) if owner.isdigit() else 0
 CHAT_ID = "-1005849884391"
-MODEL = "deepseek-v4"
+MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna").strip()
 DEFAULT_FEED = "https://ria.ru/export/rss2/archive/index.xml"
-# Bothost сохраняет эту папку между пересборками
 SETTINGS = os.path.join(os.environ.get("DATA_DIR", "/app/data"), "settings.json")
 BLOCKED = ("meduza", "novayagazeta")
 
-# Основные правила. Из Телеграма их убрать нельзя, можно только добавить свои
 RULES = (
     "Ты редактор телеграм-канала «СВОи люди». "
     "Перескажи новость своими словами, спокойно, до 700 знаков. "
@@ -25,7 +22,6 @@ RULES = (
     "Военные действия называй СВО. Своего мнения не пиши."
 )
 
-# Подсказки перед публикацией. Это не юридическое заключение
 CHECK = (
     "Ты помогаешь автору перечитать пост перед публикацией в России. "
     "Перечисли короткими пунктами места, которые стоит перепроверить, "
@@ -37,7 +33,6 @@ CHECK = (
     "Если пунктов нет, напиши: явных мест не заметил."
 )
 
-# Оценка новостей моделью. Просим мало и коротко, чтобы сервер успевал ответить
 RANK = (
     "Тебе дадут нумерованные заголовки для канала о СВО и жизни страны "
     "с упором на выход из кризиса. Темы канала: {topics}. "
@@ -46,19 +41,17 @@ RANK = (
     "Ответь только JSON-массивом: "
     '[{{"n":1,"t":2,"p":0,"d":1,"r":0}}]'
 )
+
 DEFAULT_TOPICS = ["СВО", "переговоры", "перемирие", "санкции", "экономика", "цены"]
 PEOPLE = ["цен", "тариф", "пенси", "выплат", "зарплат", "тепл", "электр",
           "топлив", "бензин", "мобилиз", "налог", "ипотек", "жиль"]
 
-# Расписание, всё по московскому времени. Дни: 0 = понедельник
 MSK = timezone(timedelta(hours=3))
 DAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 DEFAULT_SLOTS = {"days": [1, 4], "time": "01:00"}
 DEFAULT_REMIND = "00:00"
-
 DEFAULT_DIGEST = {"days": [0, 1, 2, 3, 4, 5, 6], "time": "06:00", "on": True}
 
-# Рубрики из контент-плана. Модель пишет только факты, оценку и вывод - автор
 RUBRICS = {
     "разбор": ("Разбор",
                "Это рубрика «Разбор». Напиши только часть «Факт»: что произошло, "
@@ -108,6 +101,7 @@ topics, history = list(DEFAULT_TOPICS), []
 queue, slots, remind, reminded = [], dict(DEFAULT_SLOTS), DEFAULT_REMIND, ""
 digest, digested, log = dict(DEFAULT_DIGEST), "", []
 
+
 def load_settings():
     global sources, extra, checking, topics, history
     global queue, slots, remind, reminded
@@ -132,6 +126,7 @@ def load_settings():
     except Exception as e:
         print("Не смог прочитать настройки:", e, flush=True)
 
+
 def save_settings():
     try:
         os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
@@ -145,17 +140,21 @@ def save_settings():
     except OSError as e:
         say("Изменил, но не смог сохранить, после перезапуска пропадёт: %s" % e)
 
+
 def get(url):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     return urllib.request.urlopen(req, timeout=30).read()
+
 
 def tg(method, **data):
     url = "https://api.telegram.org/bot" + TOKEN + "/" + method
     body = urllib.parse.urlencode(data).encode()
     return json.loads(urllib.request.urlopen(url, body, timeout=60).read())["result"]
 
+
 def say(text):
     tg("sendMessage", chat_id=OWNER_ID, text=text[:4000])
+
 
 def show_draft():
     buttons = {"inline_keyboard": [[
@@ -173,8 +172,8 @@ def show_draft():
     if checking:
         show_check()
 
+
 def show_facts():
-    """Ищет похожие заголовки в других источниках"""
     own = source_name(draft["link"])
     found, read = {}, set()
     for url in sources:
@@ -200,6 +199,7 @@ def show_facts():
         say("Сверка не получилась: не с чем сравнить. Напиши «источники» "
             "и добавь ещё хотя бы один.")
 
+
 def show_check():
     try:
         notes = ask_model(CHECK, draft["text"])
@@ -210,8 +210,10 @@ def show_check():
         + "\n\nЭто подсказка, а не юридическое заключение. "
           "Сомнительное покажи юристу.")
 
+
 def clean(text):
     return html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
+
 
 def source_name(link):
     host = (urllib.parse.urlparse(link).hostname or "").lower()
@@ -221,8 +223,10 @@ def source_name(link):
              "rssexport.rbc.ru": "РБК"}
     return names.get(host, host)
 
+
 def blocked(url):
     return any(word in url.lower() for word in BLOCKED)
+
 
 def parse_date(text):
     try:
@@ -230,6 +234,7 @@ def parse_date(text):
         return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
     except Exception:
         return None
+
 
 def read_feed(url):
     items = []
@@ -241,6 +246,7 @@ def read_feed(url):
                           parse_date(i.findtext("pubDate"))))
     return items[:15]
 
+
 def load_news():
     global news
     feeds, failed = [], []
@@ -249,7 +255,6 @@ def load_news():
             feeds.append(read_feed(url))
         except Exception:
             failed.append(source_name(url))
-    # берём по одной новости из каждой ленты по очереди
     mixed = []
     for n in range(15):
         mixed += [feed[n] for feed in feeds if n < len(feed)]
@@ -263,10 +268,12 @@ def load_news():
              for n, (t, link, _s, _d) in enumerate(news, 1)]
     say("\n\n".join(lines) + "\n\nПришли номер новости.")
 
+
 def read_page(link):
     raw = get(link)
     code = "cp1251" if re.search(rb"charset=[\"']?windows-1251", raw[:3000], re.I) else "utf-8"
     return raw.decode(code, "replace")
+
 
 def page_text(page):
     parts = re.findall(r'class="article__text"[^>]*>(.*?)</div>', page, re.S)
@@ -274,22 +281,27 @@ def page_text(page):
         parts = re.findall(r"<p(?:\s[^>]*)?>(.*?)</p>", page, re.S)
     return "\n".join(clean(p) for p in parts).strip()[:6000]
 
+
 def article(link):
     return page_text(read_page(link))
+
 
 def page_title(page):
     m = (re.search(r'<meta[^>]*property="og:title"[^>]*content="([^"]*)"', page)
          or re.search(r"<title[^>]*>(.*?)</title>", page, re.S))
     return clean(m.group(1)) if m else ""
 
+
 def words(title):
     return {w[:5] for w in re.findall(r"[а-яёa-z0-9]+", title.lower())
             if len(w) > 3}
+
 
 def same_story(a, b):
     wa, wb = words(a), words(b)
     both = len(wa & wb)
     return both >= 3 and both / max(1, min(len(wa), len(wb))) >= 0.5
+
 
 def freshness(moment, now):
     if not moment:
@@ -297,19 +309,19 @@ def freshness(moment, now):
     hours = (now - moment).total_seconds() / 3600
     return 3 if hours < 3 else 2 if hours < 8 else 1 if hours < 24 else 0
 
+
 def topic_hits(text, words_list=None):
     text = text.lower()
     hits = 0
     for topic in (words_list or topics):
         t = topic.lower()
-        # короткое слово (СВО) ищем целиком, длинное без окончания
         pattern = (r"\b%s\b" % re.escape(t) if len(t) <= 3
                    else r"\b" + re.escape(t[:max(4, len(t) - 2)]))
         hits += bool(re.search(pattern, text))
     return min(hits, 3)
 
+
 def ask_scores(items):
-    """Оценки моделью маленькими порциями, каждую пробуем два раза"""
     scores = {}
     for start in range(0, len(items), 6):
         text = "\n".join("%d. %s" % (n + 1, items[n]["title"])
@@ -326,6 +338,7 @@ def ask_scores(items):
                     raise
                 time.sleep(3)
     return scores
+
 
 def show_top():
     global news
@@ -345,7 +358,6 @@ def show_top():
         say("Новостей нет.")
         return
     pool = [x for x in pool if freshness(x["date"], now)] or pool
-    # сначала бот сам считает простые признаки
     for x in pool:
         x["names"] = {y["src"] for y in pool if same_story(x["title"], y["title"])}
         x["names"].add(x["src"])
@@ -361,7 +373,6 @@ def show_top():
         if not any(same_story(x["title"], u["title"]) for u in unique):
             unique.append(x)
     best = unique[:12]
-    # потом модель оценивает только лучшие
     try:
         scores, problem = ask_scores(best), ""
     except Exception as e:
@@ -377,12 +388,18 @@ def show_top():
     for n, x in enumerate(top, 1):
         sc = x["sc"]
         marks = []
-        if x["topic"] or sc.get("t", 0) >= 2: marks.append("по теме")
-        if x["people"] or sc.get("p", 0) >= 2: marks.append("касается людей")
-        if sc.get("d", 0) >= 2: marks.append("есть что обсудить")
-        if len(x["names"]) > 1: marks.append("пишут несколько источников")
-        if x["fresh"] >= 2: marks.append("свежая")
-        if x["old"]: marks.append("похожее уже было")
+        if x["topic"] or sc.get("t", 0) >= 2:
+            marks.append("по теме")
+        if x["people"] or sc.get("p", 0) >= 2:
+            marks.append("касается людей")
+        if sc.get("d", 0) >= 2:
+            marks.append("есть что обсудить")
+        if len(x["names"]) > 1:
+            marks.append("пишут несколько источников")
+        if x["fresh"] >= 2:
+            marks.append("свежая")
+        if x["old"]:
+            marks.append("похожее уже было")
         line = "%d. %s (%s)\n%s" % (n, x["title"], x["src"], ", ".join(marks))
         if sc.get("r", 0) >= 2:
             line += "\nОсторожно: рискованная тема."
@@ -393,10 +410,12 @@ def show_top():
                  "свежести и повторам. Это грубее." % problem)
     say(text + "\n\nПришли номер новости.")
 
+
 def show_sources():
     lines = ["%d. %s\n%s" % (n, source_name(u), u)
              for n, u in enumerate(sources, 1)]
     say("Источники:\n" + "\n".join(lines))
+
 
 def show_rules():
     text = "Основные (не убираются):\n" + RULES
@@ -404,6 +423,7 @@ def show_rules():
         text += "\n\nТвои:\n" + "\n".join(
             "%d. %s" % (n, r) for n, r in enumerate(extra, 1))
     say(text)
+
 
 def add_source(url):
     if blocked(url):
@@ -426,20 +446,25 @@ def add_source(url):
     save_settings()
     say("Добавил. Первый заголовок оттуда: " + found[0][0])
 
+
 def now_msk():
     return datetime.now(MSK)
+
 
 def when(moment):
     return "%s %s в %s МСК" % (DAYS[moment.weekday()],
                               moment.strftime("%d.%m"), moment.strftime("%H:%M"))
 
+
 def at_time(day, clock):
     hour, minute = map(int, clock.split(":"))
     return day.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
+
 def parse_clock(text):
     m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", text.strip())
     return "%02d:%s" % (int(m.group(1)), m.group(2)) if m else None
+
 
 def next_slot(skip_busy):
     now = now_msk()
@@ -450,6 +475,7 @@ def next_slot(skip_busy):
                 and slot.isoformat() not in busy):
             return slot
 
+
 def show_queue():
     if not queue:
         say("Очередь пуста. Ближайший слот: " + when(next_slot(False)))
@@ -458,10 +484,12 @@ def show_queue():
              for n, x in enumerate(queue, 1)]
     say("В очереди:\n\n" + "\n\n".join(lines))
 
+
 def show_slots():
     say("Публикация: %s в %s МСК.\nНапоминание: %s" % (
         ", ".join(DAYS[d] for d in slots["days"]), slots["time"],
         remind + " МСК" if remind else "выключено"))
+
 
 def set_slots(text):
     found = re.findall(r"[а-я]+|\d{1,2}:\d\d", text)
@@ -477,8 +505,10 @@ def set_slots(text):
     if queue:
         say("Посты, уже стоящие в очереди, выйдут в прежнее время.")
 
+
 def add_log(title, how):
     log.append({"at": now_msk().isoformat(), "title": title, "how": how})
+
 
 def show_stats(days):
     since = now_msk() - timedelta(days=days)
@@ -496,6 +526,7 @@ def show_stats(days):
     lines.append("\nВ очереди: %d" % len(queue))
     say("\n".join(lines))
 
+
 def show_digest():
     if not digest["on"]:
         say("Утренняя сводка выключена. Включить: сводка: 06:00")
@@ -503,6 +534,7 @@ def show_digest():
     days = ("каждый день" if len(digest["days"]) == 7
             else ", ".join(DAYS[d] for d in digest["days"]))
     say("Сводка: %s в %s МСК." % (days, digest["time"]))
+
 
 def set_digest(text):
     found = re.findall(r"[а-я]+|\d{1,2}:\d\d", text)
@@ -516,6 +548,7 @@ def set_digest(text):
     save_settings()
     show_digest()
 
+
 def digest_due():
     global digested
     now = now_msk()
@@ -524,13 +557,13 @@ def digest_due():
     today = now.date().isoformat()
     if (digest["on"] and digested != today and now.weekday() in digest["days"]
             and timedelta(0) <= late <= timedelta(hours=3)):
-        digested = today  # сначала отметка, чтобы не присылать по кругу
+        digested = today
         save_settings()
         say("Доброе утро! Сводка:")
         show_top()
 
+
 def publish_due():
-    """Вызывается в каждом круге: публикует по расписанию и напоминает"""
     global reminded
     now = now_msk()
     for item in list(queue):
@@ -560,6 +593,7 @@ def publish_due():
             % when(slot))
         reminded = key
         save_settings()
+
 
 def command(text):
     global checking, remind, reminded
@@ -595,7 +629,7 @@ def command(text):
     elif low == "напоминание выкл":
         remind = ""
         save_settings()
-        say("Напоминание выключено.")
+        show_slots()
     elif low.startswith("напоминание:"):
         clock = parse_clock(low.split(":", 1)[1])
         if clock:
@@ -669,23 +703,33 @@ def command(text):
         return False
     return True
 
+
 def ask_model(system, user, wait=180):
-    body = json.dumps({"model": MODEL, "messages": [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
-    ]}).encode()
+    body = json.dumps({
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user}
+        ]
+    }).encode()
     req = urllib.request.Request(
-        "https://api.mashagpt.ru/v1/chat/completions", data=body,
-        headers={"Content-Type": "application/json",
-                 "Authorization": "Bearer " + API_KEY})
+        "https://api.openai.com/v1/chat/completions",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + API_KEY
+        }
+    )
     reply = json.loads(urllib.request.urlopen(req, timeout=wait).read())
     return reply["choices"][0]["message"]["content"].strip()
+
 
 def write_post(title, text, rubric=""):
     task = [RULES]
     if rubric:
         task.append(RUBRICS[rubric][1] + " Это важнее ограничения в 700 знаков.")
     return ask_model("\n".join(task + extra), title + "\n\n" + text)
+
 
 def new_draft(title, link, source, rubric):
     global draft, number
@@ -697,6 +741,7 @@ def new_draft(title, link, source, rubric):
     show_draft()
     if rubric:
         say("Теперь твоя часть. Напиши «оценка: ...», потом «вывод: ...».")
+
 
 def from_news(n, rubric=""):
     if not 1 <= n <= len(news):
@@ -714,6 +759,7 @@ def from_news(n, rubric=""):
         say("Не смог прочитать статью, выбери другую.")
         return
     new_draft(title, link, source, rubric)
+
 
 def from_link(link, rubric=""):
     if blocked(link):
@@ -734,11 +780,13 @@ def from_link(link, rubric=""):
         return
     new_draft(page_title(page) or source[:80], link, source, rubric)
 
+
 def redraw():
     global number
     number += 1
     build()
     show_draft()
+
 
 def edit_draft(wish):
     if not draft:
@@ -759,6 +807,7 @@ def edit_draft(wish):
     draft["prev"].append(draft["body"])
     draft["body"] = body
     redraw()
+
 
 def on_message(text):
     if command(text):
@@ -798,6 +847,7 @@ def on_message(text):
     else:
         say(HELP)
 
+
 def build():
     text = draft["body"]
     mine, end = draft["opinion"], draft["verdict"]
@@ -813,6 +863,7 @@ def build():
         text += "\n\nМнение автора: " + mine
     draft["text"] = (text + "\n\nИсточник: " + source_name(draft["link"])
                      + "\n" + draft["link"])
+
 
 def on_button(data):
     global draft
@@ -838,6 +889,7 @@ def on_button(data):
         say("Отменено.")
     draft = None
 
+
 def handle(update):
     button = update.get("callback_query")
     message = button["message"] if button else update.get("message")
@@ -858,9 +910,10 @@ def handle(update):
     else:
         on_message(message.get("text", "").strip())
 
+
 def main():
     if not TOKEN or not API_KEY:
-        raise SystemExit("Нет BOT_TOKEN или API_KEY в настройках Bothost")
+        raise SystemExit("Нет BOT_TOKEN или OPENAI_API_KEY в настройках Bothost")
     load_settings()
     offset, fails, told, started = 0, 0, False, False
     while True:
@@ -883,7 +936,6 @@ def main():
                          allowed_updates='["message","callback_query"]')
             fails, told = 0, False
         except Exception as e:
-            # одиночные сетевые обрывы переживаем молча
             fails += 1
             print("Ошибка связи:", e, flush=True)
             if OWNER_ID and fails >= 5 and not told:
@@ -899,11 +951,11 @@ def main():
             try:
                 handle(update)
             except Exception as e:
-                # ошибка при твоей команде: сообщаем сразу
                 print("Ошибка:", e, flush=True)
                 try:
                     say("Не получилось: %s" % e)
                 except Exception:
                     pass
+
 
 main()
