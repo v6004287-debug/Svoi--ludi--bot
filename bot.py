@@ -1,7 +1,7 @@
 import json, os, re, html, time
 import urllib.request, urllib.parse
 from email.utils import parsedate_to_datetime
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import xml.etree.ElementTree as ET
 
 # Секреты здесь не пишем: они берутся из настроек Bothost
@@ -50,7 +50,19 @@ DEFAULT_TOPICS = ["СВО", "переговоры", "перемирие", "са�
 PEOPLE = ["цен", "тариф", "пенси", "выплат", "зарплат", "тепл", "электр",
           "топлив", "бензин", "мобилиз", "налог", "ипотек", "жиль"]
 
+# Расписание, всё по московскому времени. Дни: 0 = понедельник
+MSK = timezone(timedelta(hours=3))
+DAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+DEFAULT_SLOTS = {"days": [1, 4], "time": "01:00"}
+DEFAULT_REMIND = "00:00"
+
 HELP = (
+    "очередь - посты, ждущие расписания\n"
+    "убери из очереди НОМЕР\n"
+    "слоты - дни и время публикации\n"
+    "слоты: вт пт 01:00 - изменить\n"
+    "напоминание: 21:00 - когда напоминать о пустой очереди\n"
+    "напоминание выкл\n"
     "важное - пять главных новостей\n"
     "темы - список тем для отбора\n"
     "темы: СЛОВА ЧЕРЕЗ ЗАПЯТУЮ - заменить темы\n"
@@ -69,9 +81,11 @@ HELP = (
 news, draft, number = [], None, 0
 sources, extra, checking = [DEFAULT_FEED], [], True
 topics, history = list(DEFAULT_TOPICS), []
+queue, slots, remind, reminded = [], dict(DEFAULT_SLOTS), DEFAULT_REMIND, ""
 
 def load_settings():
     global sources, extra, checking, topics, history
+    global queue, slots, remind, reminded
     try:
         with open(SETTINGS, encoding="utf-8") as f:
             data = json.load(f)
@@ -80,6 +94,10 @@ def load_settings():
         checking = data.get("check", True)
         topics = data.get("topics") or list(DEFAULT_TOPICS)
         history = data.get("history", [])
+        queue = data.get("queue", [])
+        slots = data.get("slots") or dict(DEFAULT_SLOTS)
+        remind = data.get("remind", DEFAULT_REMIND)
+        reminded = data.get("reminded", "")
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -90,7 +108,9 @@ def save_settings():
         os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
         with open(SETTINGS, "w", encoding="utf-8") as f:
             json.dump({"sources": sources, "rules": extra, "check": checking,
-                       "topics": topics, "history": history[-40:]},
+                       "topics": topics, "history": history[-40:],
+                       "queue": queue, "slots": slots, "remind": remind,
+                       "reminded": reminded},
                       f, ensure_ascii=False)
     except OSError as e:
         say("Изменил, но не смог сохранить, после перезапуска пропадёт: %s" % e)
@@ -109,7 +129,9 @@ def say(text):
 
 def show_draft():
     buttons = {"inline_keyboard": [[
-        {"text": "Опубликовать", "callback_data": "pub:%d" % number},
+        {"text": "Опубликовать сейчас", "callback_data": "pub:%d" % number},
+    ], [
+        {"text": "В расписание", "callback_data": "plan:%d" % number},
         {"text": "Отмена", "callback_data": "no:%d" % number},
     ]]}
     tg("sendMessage", chat_id=OWNER_ID, text=draft["text"][:4000],
@@ -331,10 +353,120 @@ def add_source(url):
     save_settings()
     say("Добавил. Первый заголовок оттуда: " + found[0][0])
 
+def now_msk():
+    return datetime.now(MSK)
+
+def when(moment):
+    return "%s %s в %s МСК" % (DAYS[moment.weekday()],
+                              moment.strftime("%d.%m"), moment.strftime("%H:%M"))
+
+def at_time(day, clock):
+    hour, minute = map(int, clock.split(":"))
+    return day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+def parse_clock(text):
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", text.strip())
+    return "%02d:%s" % (int(m.group(1)), m.group(2)) if m else None
+
+def next_slot(skip_busy):
+    now = now_msk()
+    busy = {item["at"] for item in queue} if skip_busy else set()
+    for d in range(400):
+        slot = at_time(now + timedelta(days=d), slots["time"])
+        if (slot.weekday() in slots["days"] and slot > now
+                and slot.isoformat() not in busy):
+            return slot
+
+def show_queue():
+    if not queue:
+        say("Очередь пуста. Ближайший слот: " + when(next_slot(False)))
+        return
+    lines = ["%d. %s\n%s" % (n, when(datetime.fromisoformat(x["at"])), x["title"])
+             for n, x in enumerate(queue, 1)]
+    say("В очереди:\n\n" + "\n\n".join(lines))
+
+def show_slots():
+    say("Публикация: %s в %s МСК.\nНапоминание: %s" % (
+        ", ".join(DAYS[d] for d in slots["days"]), slots["time"],
+        remind + " МСК" if remind else "выключено"))
+
+def set_slots(text):
+    found = re.findall(r"[а-я]+|\d{1,2}:\d\d", text)
+    days = sorted({DAYS.index(w) for w in found if w in DAYS})
+    clocks = [c for c in map(parse_clock, found) if c]
+    wrong = [w for w in found if w not in DAYS and ":" not in w and w != "в"]
+    if not days or len(clocks) != 1 or wrong:
+        say("Напиши так: слоты: вт пт 01:00")
+        return
+    slots.update(days=days, time=clocks[0])
+    save_settings()
+    show_slots()
+    if queue:
+        say("Посты, уже стоящие в очереди, выйдут в прежнее время.")
+
+def publish_due():
+    """Вызывается в каждом круге: публикует по расписанию и напоминает"""
+    global reminded
+    now = now_msk()
+    for item in list(queue):
+        slot = datetime.fromisoformat(item["at"])
+        if slot > now:
+            continue
+        if now - slot > timedelta(minutes=30):
+            say("Пропущен слот %s, сам не публикую. Вот текст:\n\n%s"
+                % (when(slot), item["text"]))
+            queue.remove(item)
+            save_settings()
+        else:
+            tg("sendMessage", chat_id=CHAT_ID, text=item["text"][:4000])
+            queue.remove(item)
+            save_settings()
+            say("Опубликовано по расписанию: " + item["title"])
+    if not remind:
+        return
+    slot = next_slot(False)
+    moment = at_time(slot, remind)
+    if moment >= slot:
+        moment -= timedelta(days=1)
+    key = slot.isoformat()
+    if now >= moment and reminded != key and all(x["at"] != key for x in queue):
+        say("В очереди нет поста на %s. Напиши «важное», чтобы выбрать новость."
+            % when(slot))
+        reminded = key
+        save_settings()
+
 def command(text):
-    global checking
+    global checking, remind, reminded
     low = text.lower()
-    if low == "важное":
+    if low == "очередь":
+        show_queue()
+    elif re.fullmatch(r"убери из очереди \d+", low):
+        n = int(low.split()[-1])
+        if 1 <= n <= len(queue):
+            gone = queue.pop(n - 1)
+            save_settings()
+            say("Убрал из очереди: " + gone["title"])
+        else:
+            say("Нет поста с таким номером.")
+    elif low == "слоты":
+        show_slots()
+    elif low.startswith("слоты:"):
+        set_slots(low[6:])
+    elif low == "напоминание":
+        show_slots()
+    elif low == "напоминание выкл":
+        remind = ""
+        save_settings()
+        say("Напоминание выключено.")
+    elif low.startswith("напоминание:"):
+        clock = parse_clock(low.split(":", 1)[1])
+        if clock:
+            remind, reminded = clock, ""
+            save_settings()
+            show_slots()
+        else:
+            say("Напиши так: напоминание: 21:00")
+    elif low == "важное":
         show_top()
     elif low == "темы":
         say("Темы: " + ", ".join(topics))
@@ -391,7 +523,8 @@ def command(text):
         extra.clear()
         save_settings()
         say("Твои правила убраны, остались основные.")
-    elif low.startswith(("источник", "убери ", "правило", "сброс")):
+    elif low.startswith(("источник", "убери ", "правило", "сброс",
+                         "слоты", "напоминание", "очередь")):
         say("Не понял команду.\n\n" + HELP)
     else:
         return False
@@ -459,6 +592,14 @@ def on_button(data):
         history.append(draft["title"])
         save_settings()
         say("Опубликовано.")
+    elif action == "plan":
+        slot = next_slot(True)
+        queue.append({"at": slot.isoformat(), "text": draft["text"],
+                      "title": draft["title"]})
+        queue.sort(key=lambda x: x["at"])
+        history.append(draft["title"])
+        save_settings()
+        say("Поставил в расписание: " + when(slot))
     else:
         say("Отменено.")
     draft = None
@@ -486,6 +627,11 @@ def main():
     load_settings()
     offset, fails, told, started = 0, 0, False, False
     while True:
+        if OWNER_ID:
+            try:
+                publish_due()
+            except Exception as e:
+                print("Расписание:", e, flush=True)
         try:
             if not started:
                 old = tg("getUpdates", offset=-1)
