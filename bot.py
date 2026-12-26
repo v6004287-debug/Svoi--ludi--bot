@@ -56,7 +56,13 @@ DAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 DEFAULT_SLOTS = {"days": [1, 4], "time": "01:00"}
 DEFAULT_REMIND = "00:00"
 
+DEFAULT_DIGEST = {"days": [0, 1, 2, 3, 4, 5, 6], "time": "06:00", "on": True}
+
 HELP = (
+    "сводка - настройки утреннего топ-5\n"
+    "сводка: 07:30 или сводка: пн ср пт 08:00\n"
+    "сводка выкл\n"
+    "статистика - посты за неделю (статистика месяц - за 30 дней)\n"
     "очередь - посты, ждущие расписания\n"
     "убери из очереди НОМЕР\n"
     "слоты - дни и время публикации\n"
@@ -82,10 +88,12 @@ news, draft, number = [], None, 0
 sources, extra, checking = [DEFAULT_FEED], [], True
 topics, history = list(DEFAULT_TOPICS), []
 queue, slots, remind, reminded = [], dict(DEFAULT_SLOTS), DEFAULT_REMIND, ""
+digest, digested, log = dict(DEFAULT_DIGEST), "", []
 
 def load_settings():
     global sources, extra, checking, topics, history
     global queue, slots, remind, reminded
+    global digest, digested, log
     try:
         with open(SETTINGS, encoding="utf-8") as f:
             data = json.load(f)
@@ -98,6 +106,9 @@ def load_settings():
         slots = data.get("slots") or dict(DEFAULT_SLOTS)
         remind = data.get("remind", DEFAULT_REMIND)
         reminded = data.get("reminded", "")
+        digest = data.get("digest") or dict(DEFAULT_DIGEST)
+        digested = data.get("digested", "")
+        log = data.get("log", [])
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -110,7 +121,8 @@ def save_settings():
             json.dump({"sources": sources, "rules": extra, "check": checking,
                        "topics": topics, "history": history[-40:],
                        "queue": queue, "slots": slots, "remind": remind,
-                       "reminded": reminded},
+                       "reminded": reminded, "digest": digest,
+                       "digested": digested, "log": log[-300:]},
                       f, ensure_ascii=False)
     except OSError as e:
         say("Изменил, но не смог сохранить, после перезапуска пропадёт: %s" % e)
@@ -136,8 +148,39 @@ def show_draft():
     ]]}
     tg("sendMessage", chat_id=OWNER_ID, text=draft["text"][:4000],
        reply_markup=json.dumps(buttons))
+    try:
+        show_facts()
+    except Exception as e:
+        say("Сверка не получилась (%s). Проверь другие источники сам." % e)
     if checking:
         show_check()
+
+def show_facts():
+    """Ищет похожие заголовки в других источниках"""
+    own = source_name(draft["link"])
+    found, read = {}, set()
+    for url in sources:
+        try:
+            items = read_feed(url)
+        except Exception:
+            continue
+        for title, link, _summary, _date in items:
+            name = source_name(link)
+            if name == own:
+                continue
+            read.add(name)
+            if same_story(draft["title"], title):
+                found.setdefault(name, "%s: %s\n%s" % (name, title, link))
+    if found:
+        say("Сверка: похожее пишут и другие. Открой и сравни цифры и слова.\n\n"
+            + "\n\n".join(found.values()))
+    elif read:
+        say("Сверка: ВНИМАНИЕ, похожих заголовков у других (%s) не нашёл. "
+            "Считай, что это пока пишет только %s. Перед публикацией проверь сам."
+            % (", ".join(sorted(read)), own))
+    else:
+        say("Сверка не получилась: не с чем сравнить. Напиши «источники» "
+            "и добавь ещё хотя бы один.")
 
 def show_check():
     try:
@@ -224,10 +267,10 @@ def freshness(moment, now):
     hours = (now - moment).total_seconds() / 3600
     return 3 if hours < 3 else 2 if hours < 8 else 1 if hours < 24 else 0
 
-def topic_hits(text):
+def topic_hits(text, words_list=None):
     text = text.lower()
     hits = 0
-    for topic in topics:
+    for topic in (words_list or topics):
         t = topic.lower()
         # короткое слово (СВО) ищем целиком, длинное без окончания
         pattern = (r"\b%s\b" % re.escape(t) if len(t) <= 3
@@ -404,6 +447,58 @@ def set_slots(text):
     if queue:
         say("Посты, уже стоящие в очереди, выйдут в прежнее время.")
 
+def add_log(title, how):
+    log.append({"at": now_msk().isoformat(), "title": title, "how": how})
+
+def show_stats(days):
+    since = now_msk() - timedelta(days=days)
+    posts = [x for x in log if datetime.fromisoformat(x["at"]) >= since]
+    lines = ["За %d дней вышло постов: %d" % (days, len(posts))]
+    if posts:
+        planned = sum(x["how"] == "plan" for x in posts)
+        lines.append("По расписанию: %d, сразу: %d" % (planned, len(posts) - planned))
+        counts = {t: sum(topic_hits(x["title"], [t]) > 0 for x in posts)
+                  for t in topics}
+        hits = ["%s: %d" % (t, n) for t, n in counts.items() if n]
+        if hits:
+            lines.append("Темы по заголовкам: " + ", ".join(hits))
+        lines.append("\n" + "\n".join("- " + x["title"] for x in posts[-10:]))
+    lines.append("\nВ очереди: %d" % len(queue))
+    say("\n".join(lines))
+
+def show_digest():
+    if not digest["on"]:
+        say("Утренняя сводка выключена. Включить: сводка: 06:00")
+        return
+    days = ("каждый день" if len(digest["days"]) == 7
+            else ", ".join(DAYS[d] for d in digest["days"]))
+    say("Сводка: %s в %s МСК." % (days, digest["time"]))
+
+def set_digest(text):
+    found = re.findall(r"[а-я]+|\d{1,2}:\d\d", text)
+    days = sorted({DAYS.index(w) for w in found if w in DAYS})
+    clocks = [c for c in map(parse_clock, found) if c]
+    wrong = [w for w in found if w not in DAYS and ":" not in w and w != "в"]
+    if len(clocks) != 1 or wrong:
+        say("Напиши так: сводка: 07:30 или сводка: пн ср пт 08:00")
+        return
+    digest.update(days=days or list(range(7)), time=clocks[0], on=True)
+    save_settings()
+    show_digest()
+
+def digest_due():
+    global digested
+    now = now_msk()
+    moment = at_time(now, digest["time"])
+    late = now - moment
+    today = now.date().isoformat()
+    if (digest["on"] and digested != today and now.weekday() in digest["days"]
+            and timedelta(0) <= late <= timedelta(hours=3)):
+        digested = today  # сначала отметка, чтобы не присылать по кругу
+        save_settings()
+        say("Доброе утро! Сводка:")
+        show_top()
+
 def publish_due():
     """Вызывается в каждом круге: публикует по расписанию и напоминает"""
     global reminded
@@ -420,6 +515,7 @@ def publish_due():
         else:
             tg("sendMessage", chat_id=CHAT_ID, text=item["text"][:4000])
             queue.remove(item)
+            add_log(item["title"], "plan")
             save_settings()
             say("Опубликовано по расписанию: " + item["title"])
     if not remind:
@@ -438,7 +534,19 @@ def publish_due():
 def command(text):
     global checking, remind, reminded
     low = text.lower()
-    if low == "очередь":
+    if low == "сводка":
+        show_digest()
+    elif low == "сводка выкл":
+        digest["on"] = False
+        save_settings()
+        show_digest()
+    elif low.startswith("сводка:"):
+        set_digest(low[7:])
+    elif low in ("статистика", "статистика неделя"):
+        show_stats(7)
+    elif low == "статистика месяц":
+        show_stats(30)
+    elif low == "очередь":
         show_queue()
     elif re.fullmatch(r"убери из очереди \d+", low):
         n = int(low.split()[-1])
@@ -524,7 +632,8 @@ def command(text):
         save_settings()
         say("Твои правила убраны, остались основные.")
     elif low.startswith(("источник", "убери ", "правило", "сброс",
-                         "слоты", "напоминание", "очередь")):
+                         "слоты", "напоминание", "очередь",
+                         "сводка", "статистика")):
         say("Не понял команду.\n\n" + HELP)
     else:
         return False
@@ -590,6 +699,7 @@ def on_button(data):
     if action == "pub":
         tg("sendMessage", chat_id=CHAT_ID, text=draft["text"][:4000])
         history.append(draft["title"])
+        add_log(draft["title"], "now")
         save_settings()
         say("Опубликовано.")
     elif action == "plan":
@@ -616,7 +726,10 @@ def handle(update):
     if user != OWNER_ID:
         return
     if button:
-        tg("answerCallbackQuery", callback_query_id=button["id"])
+        try:
+            tg("answerCallbackQuery", callback_query_id=button["id"])
+        except Exception as e:
+            print("Отметка кнопки:", e, flush=True)
         on_button(button["data"])
     else:
         on_message(message.get("text", "").strip())
@@ -632,6 +745,10 @@ def main():
                 publish_due()
             except Exception as e:
                 print("Расписание:", e, flush=True)
+            try:
+                digest_due()
+            except Exception as e:
+                print("Сводка:", e, flush=True)
         try:
             if not started:
                 old = tg("getUpdates", offset=-1)
