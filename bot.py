@@ -14,6 +14,12 @@ MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna").strip()
 # Бесплатная модель Z.ai. Ключ задаётся только в настройках Bothost.
 ZAI_KEY = os.environ.get("ZAI_API_KEY", "").strip()
 ZAI_MODEL = os.environ.get("ZAI_MODEL", "glm-4.7-flash").strip()
+ZAI_PAUSES = (5, 15)     # паузы перед повтором при ошибке 429
+openai_mode = False      # «модель openai»: всегда OpenAI
+openai_once = False      # разрешено кнопкой на одно действие
+ai_job = None            # что повторить, если Z.ai не ответил
+openai_offer = None      # (номер, действие), о котором ещё не спросили
+openai_pending = None    # (номер, действие), ждём ответа на кнопки
 DEFAULT_FEED = "https://ria.ru/export/rss2/archive/index.xml"
 SETTINGS = os.path.join(os.environ.get("DATA_DIR", "/app/data"), "settings.json")
 BLOCKED = ("meduza", "novayagazeta")
@@ -71,6 +77,7 @@ RUBRICS = {
 
 HELP = (
     "меню или /menu - открыть кнопки управления\n"
+    "модель zai - бесплатная модель, модель openai - платная\n"
     "статус - диагностика Telegram, OpenAI и источников\n"
     "черновики - список сохранённых черновиков\n"
     "черновик - показать активный черновик\n"
@@ -130,6 +137,7 @@ digest, digested, log = dict(DEFAULT_DIGEST), "", []
 
 
 def load_settings():
+    global openai_mode
     global sources, extra, checking, topics, history
     global queue, slots, remind, reminded, digest, digested, log
     global draft, number, draft_archive, pending_queue_edit, settings_ok
@@ -142,6 +150,7 @@ def load_settings():
         sources = data.get("sources") or [DEFAULT_FEED]
         extra = data.get("rules", [])
         checking = data.get("check", True)
+        openai_mode = data.get("openai_mode") is True
         topics = data.get("topics") or list(DEFAULT_TOPICS)
         history = data.get("history", [])
         queue = data.get("queue", [])
@@ -196,7 +205,7 @@ def save_settings():
         os.makedirs(directory, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=directory)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"sources": sources, "rules": extra, "check": checking,
+            json.dump({"sources": sources, "rules": extra, "check": checking, "openai_mode": openai_mode,
                        "topics": topics, "history": history[-40:],
                        "queue": queue, "slots": slots, "remind": remind,
                        "reminded": reminded, "digest": digest, "digested": digested,
@@ -253,7 +262,7 @@ _RETRY_HTTP = frozenset((429, 500, 502, 503, 504))
 class SafeRequestError(RuntimeError):
     """A service error whose display string cannot include a URL, body or secret."""
     def __init__(self, service, kind, code=None):
-        self.service = service if service in ("OpenAI", "Telegram", "Источник") else "Запрос"
+        self.service = service if service in ("OpenAI", "Z.ai", "Telegram", "Источник") else "Запрос"
         self.kind = kind if re.fullmatch(r"[A-Za-z0-9_]{1,50}", str(kind)) else "Error"
         self.code = code if type(code) is int and 100 <= code <= 599 else None
         super().__init__(self.service + ": " + ("HTTP %d" % self.code if self.code else self.kind))
@@ -401,7 +410,7 @@ def show_status():
         "Это локальные счётчики, не счёт за API. При сбоях часть расхода может быть неизвестна.%s" % (
             minutes // 60, minutes % 60,
             _event_description("tg_ok"), _event_description("tg_error"),
-            _event_description("api_ok"), _event_description("api_error"), MODEL,
+            _event_description("api_ok"), _event_description("api_error"), MODEL if openai_mode or not ZAI_KEY else ZAI_MODEL,
             _event_description("web_ok"), _event_description("web_error"), day,
             counts["openai_attempts"], counts["openai_ok"], counts["openai_errors"],
             counts["tokens"], counts["usage_unknown"], counts["ai_cache_hits"],
@@ -678,8 +687,10 @@ def collect_editor_check(text):
 
 
 def show_draft():
+    global ai_job
     if not draft:
         return
+    ai_job = ("review", draft.get("id"))
     # Сначала черновик (без кнопок публикации), затем обе проверки.
     draft["review"] = None
     if not save_settings(): return
@@ -818,7 +829,8 @@ def ask_scores(items):
 
 
 def show_top():
-    global news
+    global news, ai_job
+    ai_job = ("top",)
     say("Отбираю новости, подожди.")
     now = datetime.now(timezone.utc)
     pool, failed = [], []
@@ -1141,7 +1153,7 @@ def publish_due():
 
 
 def command(text):
-    global checking, remind, reminded
+    global checking, remind, reminded, openai_mode
     low = text.lower()
     low = MENU_COMMANDS.get(low, low)
     if low in ("статус", "/status"):
@@ -1149,6 +1161,18 @@ def command(text):
         return True
     if low in ("меню", "/menu", "главное меню"):
         show_menu()
+    elif low in ("модель", "модель openai", "модель zai"):
+        if low == "модель openai" and not API_KEY:
+            say("Нет ключа OpenAI в настройках Bothost.")
+            return True
+        if low == "модель zai" and not ZAI_KEY:
+            say("Нет ключа Z.ai в настройках Bothost.")
+            return True
+        if low != "модель":
+            openai_mode = low == "модель openai"
+            save_settings()
+        say("Сейчас работает: " + ("OpenAI (может стоить денег)" if openai_mode or not ZAI_KEY
+            else "Z.ai, бесплатная модель") + ".\nПереключить: «модель openai» или «модель zai».")
     elif low in ("черновики", "/drafts"):
         show_drafts()
     elif low in ("черновик", "/draft"):
@@ -1275,7 +1299,7 @@ def command(text):
 
 
 def ask_zai(system, user, wait):
-    """Ответ модели Z.ai или None, если она не ответила."""
+    """(ответ, None) или (None, ошибка). При 429 ждёт и пробует ещё."""
     body = json.dumps({
         "model": ZAI_MODEL,
         "messages": [
@@ -1287,20 +1311,63 @@ def ask_zai(system, user, wait):
     req = urllib.request.Request(
         "https://api.z.ai/api/paas/v4/chat/completions", data=body,
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + ZAI_KEY})
-    print("ZAI REQUEST:", ZAI_MODEL, flush=True)
+    for pause in ZAI_PAUSES + (None,):
+        print("ZAI REQUEST:", ZAI_MODEL, flush=True)
+        try:
+            with urllib.request.urlopen(req, timeout=max(5, min(wait, 90))) as response:
+                reply = json.loads(_read_bounded(response, _API_BODY_LIMIT))
+            content = reply["choices"][0]["message"]["content"]
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("EmptyResponse")
+        except Exception as e:
+            print("ZAI ERROR:", safe_error_text(e), flush=True)
+            _diag_event("api_error", "Z.ai " + safe_error_text(e), force=True)
+            if pause is not None and getattr(e, "code", None) == 429:
+                time.sleep(pause)
+                continue
+            return None, e
+        print("ZAI STATUS: 200", flush=True)
+        _diag_event("api_ok", "Z.ai", force=True)
+        return content.strip(), None
+
+
+def offer_openai():
+    """Спрашивает разрешение на платную модель после отказа Z.ai."""
+    global openai_offer, openai_pending
+    if not openai_offer:
+        return
+    openai_pending, openai_offer = openai_offer, None
+    number_ = openai_pending[0]
     try:
-        with urllib.request.urlopen(req, timeout=max(5, min(wait, 90))) as response:
-            reply = json.loads(_read_bounded(response, _API_BODY_LIMIT))
-        content = reply["choices"][0]["message"]["content"]
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("EmptyResponse")
+        send_buttons("Z.ai сейчас не отвечает. Сделать это через OpenAI? Это может стоить денег.",
+                     [[("Да, через OpenAI", "oai:yes:%d" % number_)],
+                      [("Нет, подожду", "oai:no:%d" % number_)]])
     except Exception as e:
-        print("ZAI ERROR:", safe_error_text(e), flush=True)
-        _diag_event("api_error", "Z.ai " + safe_error_text(e), force=True)
-        return None
-    print("ZAI STATUS: 200", flush=True)
-    _diag_event("api_ok", "Z.ai", force=True)
-    return content.strip()
+        print("Вопрос про OpenAI:", safe_error_text(e), flush=True)
+
+
+def answer_openai(answer, number_):
+    global openai_pending, openai_once
+    if not openai_pending or openai_pending[0] != number_:
+        say("Кнопка устарела. Повтори действие.")
+        return
+    job = openai_pending[1]
+    openai_pending = None
+    if answer == "no":
+        say("Хорошо, OpenAI не трогаю. Повтори действие позже.")
+        return
+    openai_once = True
+    try:
+        if job[0] == "update":
+            handle(job[1])
+        elif job[0] == "top":
+            show_top()
+        elif draft and draft.get("id") == job[1]:
+            show_draft()
+        else:
+            say("Черновик уже сменился. Открой «Черновики».")
+    finally:
+        openai_once = False
 
 
 def ask_model(system, user, wait=180, cache=False):
@@ -1319,14 +1386,21 @@ def ask_model(system, user, wait=180, cache=False):
         if cached is not None:
             _diag_count("ai_cache_hits", force=True)
             return cached.decode("utf-8")
-    if ZAI_KEY:
-        content = ask_zai(system, user, wait)
+    if ZAI_KEY and not (openai_mode or openai_once):
+        global openai_offer
+        # Уже отказал в этом действии: не ждём повторно.
+        if openai_offer and openai_offer[1] == ai_job:
+            raise SafeRequestError("Z.ai", "Unavailable")
+        content, error = ask_zai(system, user, wait)
         if content is not None:
             if cache:
                 _cache_put(_AI_CACHE, cache_key, content.encode("utf-8"), 16, 256 * 1024)
             return content
-        if not API_KEY:
-            raise SafeRequestError("OpenAI", "ZaiUnavailable")
+        if API_KEY and ai_job:
+            openai_offer = (int(time.time() * 1000), ai_job)
+        raise SafeRequestError("Z.ai", type(error).__name__, getattr(error, "code", None))
+    if not API_KEY:
+        raise SafeRequestError("OpenAI", "NoKey")
     req = urllib.request.Request(
         "https://api.openai.com/v1/chat/completions", data=body,
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + API_KEY})
@@ -1553,6 +1627,8 @@ def on_button(data):
     global draft, number
     if data.startswith("menu:"):
         on_menu_button(data.split(":",1)[1]);return
+    if re.fullmatch(r"oai:(?:yes|no):\d+",data):
+        _,answer,n=data.split(":");answer_openai(answer,int(n));return
     if data=="active:0":show_draft_preview();return
     if re.fullmatch(r"drafts:\d+",data):show_drafts(int(data.split(":")[1]));return
     if re.fullmatch(r"restore:[a-f0-9]{32}",data):restore_draft(data.split(":")[1]);return
@@ -1605,6 +1681,8 @@ def on_button(data):
 
 
 def handle(update):
+    global ai_job
+    ai_job = ("update", update)
     button = update.get("callback_query")
     message = button["message"] if button else update.get("message")
     if not message or message["chat"]["type"] != "private":
@@ -1641,6 +1719,7 @@ def main():
                 digest_due()
             except Exception as e:
                 print("Сводка:", safe_error_text(e), flush=True)
+            offer_openai()
         try:
             if not started:
                 old = tg("getUpdates", offset=-1)
@@ -1671,6 +1750,7 @@ def main():
                     say("Не получилось: %s" % safe_error_text(e))
                 except Exception:
                     pass
+            offer_openai()
 
 
 # Fact review and article extraction. These definitions are intended to be
