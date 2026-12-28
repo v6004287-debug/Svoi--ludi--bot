@@ -11,6 +11,9 @@ owner = os.environ.get("OWNER_ID", "").strip()
 OWNER_ID = int(owner) if owner.isdigit() else 0
 CHAT_ID = "-1005849884391"
 MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna").strip()
+# Бесплатная модель Z.ai. Ключ задаётся только в настройках Bothost.
+ZAI_KEY = os.environ.get("ZAI_API_KEY", "").strip()
+ZAI_MODEL = os.environ.get("ZAI_MODEL", "glm-4.7-flash").strip()
 DEFAULT_FEED = "https://ria.ru/export/rss2/archive/index.xml"
 SETTINGS = os.path.join(os.environ.get("DATA_DIR", "/app/data"), "settings.json")
 BLOCKED = ("meduza", "novayagazeta")
@@ -1271,6 +1274,35 @@ def command(text):
     return True
 
 
+def ask_zai(system, user, wait):
+    """Ответ модели Z.ai или None, если она не ответила."""
+    body = json.dumps({
+        "model": ZAI_MODEL,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user}
+        ],
+        "thinking": {"type": "disabled"}
+    }, ensure_ascii=False).encode()
+    req = urllib.request.Request(
+        "https://api.z.ai/api/paas/v4/chat/completions", data=body,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + ZAI_KEY})
+    print("ZAI REQUEST:", ZAI_MODEL, flush=True)
+    try:
+        with urllib.request.urlopen(req, timeout=max(5, min(wait, 90))) as response:
+            reply = json.loads(_read_bounded(response, _API_BODY_LIMIT))
+        content = reply["choices"][0]["message"]["content"]
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("EmptyResponse")
+    except Exception as e:
+        print("ZAI ERROR:", safe_error_text(e), flush=True)
+        _diag_event("api_error", "Z.ai " + safe_error_text(e), force=True)
+        return None
+    print("ZAI STATUS: 200", flush=True)
+    _diag_event("api_ok", "Z.ai", force=True)
+    return content.strip()
+
+
 def ask_model(system, user, wait=180, cache=False):
     # Opt-in exact-input cache is intended for short-lived ranking checks, not
     # fresh writing or publication review. The key includes model and prompts.
@@ -1287,6 +1319,14 @@ def ask_model(system, user, wait=180, cache=False):
         if cached is not None:
             _diag_count("ai_cache_hits", force=True)
             return cached.decode("utf-8")
+    if ZAI_KEY:
+        content = ask_zai(system, user, wait)
+        if content is not None:
+            if cache:
+                _cache_put(_AI_CACHE, cache_key, content.encode("utf-8"), 16, 256 * 1024)
+            return content
+        if not API_KEY:
+            raise SafeRequestError("OpenAI", "ZaiUnavailable")
     req = urllib.request.Request(
         "https://api.openai.com/v1/chat/completions", data=body,
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + API_KEY})
@@ -1586,8 +1626,8 @@ def handle(update):
 
 
 def main():
-    if not TOKEN or not API_KEY:
-        raise SystemExit("Нет BOT_TOKEN или OPENAI_API_KEY в настройках Bothost")
+    if not TOKEN or not (API_KEY or ZAI_KEY):
+        raise SystemExit("Нет BOT_TOKEN или ключа модели в настройках Bothost")
     load_diagnostics()
     load_settings()
     offset, fails, told, started = 0, 0, False, False
