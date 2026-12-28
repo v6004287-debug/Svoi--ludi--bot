@@ -15,6 +15,7 @@ MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna").strip()
 ZAI_KEY = os.environ.get("ZAI_API_KEY", "").strip()
 ZAI_MODEL = os.environ.get("ZAI_MODEL", "glm-4.7-flash").strip()
 ZAI_PAUSES = (5, 15)     # паузы перед повтором при ошибке 429
+own_wait = False         # ждём текст для «Свой пост»
 openai_mode = False      # «модель openai»: всегда OpenAI
 openai_once = False      # разрешено кнопкой на одно действие
 ai_job = None            # что повторить, если Z.ai не ответил
@@ -77,6 +78,7 @@ RUBRICS = {
 
 HELP = (
     "меню или /menu - открыть кнопки управления\n"
+    "свой пост - опубликовать свой текст без переделки\n"
     "модель zai - бесплатная модель, модель openai - платная\n"
     "статус - диагностика Telegram, OpenAI и источников\n"
     "черновики - список сохранённых черновиков\n"
@@ -119,12 +121,13 @@ MAIN_MENU = [
     ["📝 Черновики", "📅 Очередь"],
     ["📊 Статистика", "⚙️ Настройки"],
     ["🩺 Статус", "❓ Помощь"],
+    ["✍️ Свой пост"],
 ]
 MENU_COMMANDS = {
     "📰 главное": "важное", "📋 новости": "новости",
     "📝 черновик": "черновики", "📝 черновики": "черновики", "📅 очередь": "очередь",
     "📊 статистика": "меню статистики", "⚙️ настройки": "настройки",
-    "🩺 статус": "статус", "❓ помощь": "помощь",
+    "🩺 статус": "статус", "❓ помощь": "помощь", "✍️ свой пост": "свой пост",
 }
 
 news, draft, number = [], None, int(time.time() * 1000)
@@ -696,13 +699,15 @@ def show_draft():
     if not save_settings(): return
     say(draft["text"][:3900] + ("\n… [текст длиннее лимита, сократи]" if len(draft["text"])>3900 else ""))
     say("🔎 Проверяю источники и формулировки. Публикация пока закрыта.")
+    own = draft.get("source_kind") == "own"
     try:
-        fact = collect_fact_review(draft)
+        fact = ("Это твой текст: сверку по источникам не делаю, факты проверь сам."
+                if own else collect_fact_review(draft))
         if not isinstance(fact,str) or not fact.strip():
             raise ValueError("empty review")
     except Exception as e:
         fact = "Сверка не получилась (%s). Это не подтверждение фактов. Проверь источники вручную." % type(e).__name__
-    if draft.get("source_kind") != "full":
+    if draft.get("source_kind") not in ("full", "own"):
         fact = "⚠️ Исходник неполный: RSS или ограниченное извлечение текста.\n" + fact
     draft["review"] = {"done": True, "approved": False, "fact": fact[:3900],
                        "editor": collect_editor_check(draft["text"])[:3900]}
@@ -1008,7 +1013,7 @@ def request_queue_edit(n,text):
         try: fact=collect_fact_review(probe)[:3500]
         except Exception as e: fact="Сверка не получилась: "+type(e).__name__+". Проверь источники вручную."
     else:
-        fact="⚠️ В старом посте исходная статья не сохранена. Сверка фактов невозможна. Сам проверь текст и источник."
+        fact="⚠️ Исходной статьи у этого поста нет. Сверка фактов невозможна. Сам проверь текст и источник."
     editor=collect_editor_check(text)
     pending_queue_edit={"id":uuid.uuid4().hex,"qid":queue_id(item),"old":item["text"],"new":text}
     if not save_settings(): return
@@ -1547,7 +1552,42 @@ def edit_draft(wish):
     redraw()
 
 
+def new_own_draft(text):
+    global draft, number
+    if not settings_ok:
+        say("Настройки не прочитались: не создаю новый черновик, чтобы не потерять сохранённые.");return
+    previous, previous_number = draft, number
+    if draft:
+        draft_archive.append(draft)
+    number = max(number+1,int(time.time()*1000))
+    draft = {"id":uuid.uuid4().hex,"body":text,"link":"","opinion":"","verdict":"",
+             "title":text.split("\n")[0][:80],"source":text,"source_kind":"own","rubric":"","prev":[],"review":None}
+    build()
+    if not save_settings():
+        draft, number = previous, previous_number
+        if previous: draft_archive.pop()
+        return
+    show_draft()
+
+
 def on_message(text):
+    global own_wait
+    low = text.lower()
+    if MENU_COMMANDS.get(low, low) == "свой пост":
+        own_wait = True
+        say("Пришли текст поста одним сообщением. Я не буду его переделывать. Передумал - напиши «отмена».")
+        return
+    if own_wait:
+        if low == "отмена":
+            own_wait = False
+            say("Отменил.");return
+        if low in MENU_COMMANDS or text.startswith("/"):
+            own_wait = False
+        elif not text:
+            say("Нужен именно текст. Пришли его или напиши «отмена».");return
+        else:
+            own_wait = False
+            new_own_draft(text);return
     if command(text):
         return
     low = text.lower()
@@ -1574,6 +1614,8 @@ def on_message(text):
             redraw()
         else:
             say("Возвращать нечего.")
+    elif draft and draft.get("source_kind") == "own" and text and not text.startswith("/") and not text.isdigit():
+        say("Это твой пост, я его не меняю. Чтобы заменить текст, нажми «Свой пост». Переделать моделью: «правка: ...».")
     elif draft and text and not text.startswith("/") and not text.isdigit():
         if draft.get("send_state") in ("sending","uncertain"):
             say("Сначала выясни, был ли опубликован этот черновик.");return
@@ -1592,6 +1634,9 @@ def on_message(text):
 
 def build():
     text = draft["body"]
+    if draft.get("source_kind") == "own":
+        draft["text"] = text
+        return
     mine, end = draft["opinion"], draft["verdict"]
     if draft["rubric"]:
         text = RUBRICS[draft["rubric"]][0] + "\n\n" + text
